@@ -1,10 +1,14 @@
-data/
+@"
+data/*
+!data/split_train_ids.csv
+!data/split_val_ids.csv
 .RData
 .Rhistory
 .Rproj.user/
 .ipynb_checkpoints/
 catboost_info/
-~$*
+~`$*
 *.crdownload
 *.html
 *_files/
+"@ | Set-Content .gitignore
