@@ -400,7 +400,7 @@ head(naive_train)
 ```
 
 | Column | Formula | Explanation |
-|:---------------------|:--------------------------:|---------------------:|
+|:---|:--:|---:|
 | UniqueId | given | Identifier |
 | next_3m_txn_count | given | Response |
 | lifetime_total | $\sum_{k=0}^{K_i} n_{i,k}$ | grand total transactions for customer i |
@@ -509,18 +509,15 @@ write.csv(val_ids,   file.path(data_directory, "split_val_ids.csv"),   row.names
 
 CatBoost (val RMSLE 0.393 vs 0.418) showed that some non-history features add information on top of the EWMA level. By throwing our data into this boosting model, which was able to learn some predictive relationships on top of transaction history alone, we have been able to better minimize our model RMSLE.
 
-It's worthwhile noting that the best RMSLE achieved in the competition itself was only around 0.36, so additional tweaking and optimization of our model is sure to only bring us diminishing returns proportional to our time spend. It's also worthwhile noting that spending the extra time really thinking through how to setup our baseline model gave us a really good foundation for modelling the problem overall. And despite incorporating the power of an entirely different modelling technique, we were only able  to improve our model RMSLE by about 0.02.
+It's worthwhile noting that the best RMSLE achieved in the competition itself was only around 0.36, so additional tweaking and optimization of our model is sure to only bring us diminishing returns proportional to our time spend. It's also worthwhile noting that spending the extra time really thinking through how to setup our baseline model gave us a really good foundation for modelling the problem overall. And despite incorporating the power of an entirely different modelling technique, we were only able to improve our model RMSLE by about 0.02.
 
 The main purpose of incorporating our boosting algorithm was to better inform our predictions by considering financial, demographic as well as qualitative data relating to all our transactions instead of raw counts alone, which are the strongest predictor of future transaction count.
 
-In our python notebook important cleaning decisions made were to: 
-  1) Not consider customers outside a valid age range of: 16-100 since children nor the very elderly likely bank for themselves and thus their age related data is likely incorrect since a differently age parent, guardian, or caretaker is likely transacting on their behalf.
-  2) we only consider behavioral features of the transaction data for 12 months prior to our holiday period (Since by the very premise of our EWMA they're barely informative so we're making a space, time, and accuracy trade-off )
+In our python notebook important cleaning decisions made were to: 1) Not consider customers outside a valid age range of: 16-100 since children nor the very elderly likely bank for themselves and thus their age related data is likely incorrect since a differently age parent, guardian, or caretaker is likely transacting on their behalf. 2) we only consider behavioral features of the transaction data for 12 months prior to our holiday period (Since by the very premise of our EWMA they're barely informative so we're making a space, time, and accuracy trade-off )
 
----
+------------------------------------------------------------------------
 
 **Claude code:**
-
 
 ```{r}
 
@@ -586,9 +583,9 @@ ext_val   <- build_master_r(val_ids)
 
 **Preparing the features for `lm()`.** Unlike CatBoost, `lm()` drops any row with an NA and can't predict for a category it never saw. So, using the **train** set only:
 
-- Missing numbers (age, debit_share) are filled with the train median, and age gets a missing flag.
-- Categories with fewer than 30 train customers are pooled into "Other". This stops coefficients from being fitted on a handful of people.
-- Each factor's reference level is its most common category. Every coefficient then reads as "compared to the typical customer".
+-   Missing numbers (age, debit_share) are filled with the train median, and age gets a missing flag.
+-   Categories with fewer than 30 train customers are pooled into "Other". This stops coefficients from being fitted on a handful of people.
+-   Each factor's reference level is its most common category. Every coefficient then reads as "compared to the typical customer".
 
 ```{r}
 
@@ -629,8 +626,7 @@ sapply(ext_train[cat_vars], nlevels)   # how many levels each factor kept
 ## Claude AI ____________________________________________________________
 ```
 
-**Claude code:**
----
+## **Claude code:**
 
 **Final Model - best balance of our "null" and full models:**
 
@@ -726,5 +722,3 @@ scatter(ext_train, "Final model: train") + scatter(ext_val, "Final model: valida
 & + \sum_{j} \gamma_j \, \mathbb{1}[\text{TopTxnType}_i = j] + \sum_{k} \delta_k \, \mathbb{1}[\text{BankingType}_i = k] + \sum_{m} \kappa_m \, \mathbb{1}[\text{ClientType}_i = m] \\
 & + \theta \, \text{DebitShare}_i + \phi_1 \log(1+\text{FinMonths}_i) + \phi_2 \, \text{HasFin}_i + \sum_{r=1}^{3} \eta_r \, N_r(\text{age}_i)
 \end{aligned}
-
-
