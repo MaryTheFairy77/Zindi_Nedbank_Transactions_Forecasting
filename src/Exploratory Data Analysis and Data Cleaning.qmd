@@ -9,35 +9,23 @@ editor: visual
 
 ## Loading data
 
-```{r, message=FALSE}
+```{r, message=FALSE, warning=FALSE}
 
 library(tidyverse)
 library(arrow)
 library(lubridate)
 library(fixest)
+library(here)
+here::i_am("src/Exploratory Data Analysis and Data Cleaning.qmd")
+data_directory = here("data")
 
-data_directory = "C:/Users/User/Documents/Modelling Assignment/data"
+unsplit_train = read.csv(file.path(data_directory, "Train.csv"), header = TRUE)
+variable_names = read.csv(file.path(data_directory, "VariableDefinitions.csv"), header = TRUE)
+test = read.csv(file.path(data_directory, "Test.csv"), header = TRUE)
 
-unsplit_train = read.csv(file.path(data_directory,
-                                   "Train.csv"), 
-                         header = TRUE)
-variable_names = read.csv(file.path(data_directory,
-                                    "VariableDefinitions.csv"), 
-                           header = TRUE)
-
-test = read.csv(file.path(data_directory,
-                                    "Test.csv"), 
-                           header = TRUE)
-
-unsplit_txn = read_parquet(file.path(data_directory,
-                                    "transactions_features.parquet"),
-                           header = TRUE)
-unsplit_fin = read_parquet(file.path(data_directory,
-                                    "financials_features.parquet"),
-                           header = TRUE)
-unsplit_demo = read_parquet(file.path(data_directory,
-                                    "demographics_clean.parquet"),
-                           header = TRUE)
+unsplit_txn = read_parquet(file.path(data_directory, "transactions_features.parquet"))
+unsplit_fin = read_parquet(file.path(data_directory, "financials_features.parquet"))
+unsplit_demo = read_parquet(file.path(data_directory, "demographics_clean.parquet"))
 ```
 
 ```{r, results='hide'}
@@ -325,7 +313,7 @@ Ok so from our very basics of the parsing as well as our README we can see a cou
 So we lowkey don't really need the variable names stuff since its just explanation to help us with the work we're doing. And I'll use a standard 70/30 training validation split before testing my model on the test data much later.
 
 | TSN                         |        FIN        |                         DEMO |
-|:----------------------------|:-----------------:|-----------------------------:|
+|:--------------------------|:----------------:|--------------------------:|
 | UniqueID                    |     UniqueID      |                     UniqueID |
 | AccountID                   |     AccountID     |                    BirthDate |
 | TransactionDate             |      RunDate      |                       Gender |
@@ -400,7 +388,7 @@ head(naive_train)
 ```
 
 | Column | Formula | Explanation |
-|:---|:--:|---:|
+|:-----------------------|:----------------------:|-----------------------:|
 | UniqueId | given | Identifier |
 | next_3m_txn_count | given | Response |
 | lifetime_total | $\sum_{k=0}^{K_i} n_{i,k}$ | grand total transactions for customer i |
@@ -509,15 +497,13 @@ write.csv(val_ids,   file.path(data_directory, "split_val_ids.csv"),   row.names
 
 CatBoost (val RMSLE 0.393 vs 0.418) showed that some non-history features add information on top of the EWMA level. By throwing our data into this boosting model, which was able to learn some predictive relationships on top of transaction history alone, we have been able to better minimize our model RMSLE.
 
-It's worthwhile noting that the best RMSLE achieved in the competition itself was only around 0.36, so additional tweaking and optimization of our model is sure to only bring us diminishing returns proportional to our time spend. It's also worthwhile noting that spending the extra time really thinking through how to setup our baseline model gave us a really good foundation for modelling the problem overall. And despite incorporating the power of an entirely different modelling technique, we were only able to improve our model RMSLE by about 0.02.
+It's worthwhile noting that the best RMSLE achieved in the competition itself was only around 0.36, so additional tweaking and optimization of our model is sure to only bring us diminishing returns proportional to our time spend. It's also worthwhile noting that spending the extra time really thinking through how to setup our baseline model gave us a really good foundation for modelling the problem overall. And despite incorporating the power of an entirely different modelling technique, we were only able to improve our model RMSLE by about 0.025 or 6%.
 
 The main purpose of incorporating our boosting algorithm was to better inform our predictions by considering financial, demographic as well as qualitative data relating to all our transactions instead of raw counts alone, which are the strongest predictor of future transaction count.
 
 In our python notebook important cleaning decisions made were to: 1) Not consider customers outside a valid age range of: 16-100 since children nor the very elderly likely bank for themselves and thus their age related data is likely incorrect since a differently age parent, guardian, or caretaker is likely transacting on their behalf. 2) we only consider behavioral features of the transaction data for 12 months prior to our holiday period (Since by the very premise of our EWMA they're barely informative so we're making a space, time, and accuracy trade-off )
 
 ------------------------------------------------------------------------
-
-**Claude code:**
 
 ```{r}
 
@@ -626,8 +612,6 @@ sapply(ext_train[cat_vars], nlevels)   # how many levels each factor kept
 ## Claude AI ____________________________________________________________
 ```
 
-## **Claude code:**
-
 **Final Model - best balance of our "null" and full models:**
 
 ```{r}
@@ -716,9 +700,128 @@ scatter(ext_train, "Final model: train") + scatter(ext_val, "Final model: valida
 
 
 ```
+#### Final Model Equation:
 
+$$
 \begin{aligned}
 \log(1+\hat{y}_i) = \; & \beta_0 + \beta_1 \log(1+\text{level}_i) \\
 & + \sum_{j} \gamma_j \, \mathbb{1}[\text{TopTxnType}_i = j] + \sum_{k} \delta_k \, \mathbb{1}[\text{BankingType}_i = k] + \sum_{m} \kappa_m \, \mathbb{1}[\text{ClientType}_i = m] \\
 & + \theta \, \text{DebitShare}_i + \phi_1 \log(1+\text{FinMonths}_i) + \phi_2 \, \text{HasFin}_i + \sum_{r=1}^{3} \eta_r \, N_r(\text{age}_i)
 \end{aligned}
+$$
+
+After using our gradient boosting machine learning algorithm as a means of further feature filtration to extract any non-linear insights, we found that features such as: top transaction type, banking type, client type, debit share, finMonths (how long we've seen the customer's financial data), hasFin (whether the customer has financial data), and age all also hold predictive value, allowing our final model to be slightly more nuanced/intelligent than our first. we used hypothesis testing to choose which of our explanatory features found from our CatBoost pass should be part of our final model. However, we can also see that despite this, the improvement in RMSLE, from our baseline regression model to our final model with additional feature consideration is only better by about 2%, which is not amazingly different. A valuable lesson can be learned in the trade off between the expense of our model, its complexity and the actual model improvement measure.
+
+| Model                    | Parameters | Train RMSLE | Val RMSLE |
+|:-------------------------|:----------:|:-----------:|:---------:|
+| Null (EWMA only)         | 2          | 0.421       | 0.418     |
+| Full (+15 features)      | 44         | 0.414       | 0.410     |
+| **Final ** | **14** | **0.415**   | **0.410** |
+| CatBoost                 | n/a        | 0.341       | 0.393     |
+
+## Business Use: 
+
+```{r}
+# Standardise validation residuals using the TRAIN residual SD 
+
+res_sd <- sd(log1p(ext_train$next_3m_txn_count) - log1p(ext_train$pred_final))
+
+ext_val <- ext_val %>%
+  mutate(resid = log1p(next_3m_txn_count) - log1p(pred_final),
+         z     = resid / res_sd,
+         flag  = factor(case_when(z >  3 ~ "Unusually high (fraud review)",
+                                  z < -3 ~ "Unusually low (dormancy / churn)",
+                                  TRUE   ~ "Normal"),
+                        levels = c("Normal", "Unusually high (fraud review)",
+                                   "Unusually low (dormancy / churn)")))
+
+n_flag   <- sum(ext_val$flag != "Normal")
+n_high   <- sum(ext_val$flag == "Unusually high (fraud review)")
+count_bk <- c(0, 5, 10, 25, 50, 100, 250, 500, 1000)   # readable axis labels
+
+ggplot(ext_val, aes(log1p(pred_final), log1p(next_3m_txn_count))) +
+  # normal range: +/- 3 SD around the "perfect prediction" line
+  geom_ribbon(aes(ymin = log1p(pred_final) - 3 * res_sd,
+                  ymax = log1p(pred_final) + 3 * res_sd),
+              fill = "grey90") +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey40") +
+  geom_point(data = filter(ext_val, flag == "Normal"), colour = "grey60", alpha = 0.3, size = 1) +
+  geom_point(data = filter(ext_val, flag != "Normal"), aes(colour = flag), size = 2.2) +
+  scale_colour_manual(values = c("Unusually high (fraud review)"   = "red",
+                                 "Unusually low (dormancy / churn)" = "blue")) +
+  scale_x_continuous(breaks = log1p(count_bk), labels = count_bk) +
+  scale_y_continuous(breaks = log1p(count_bk), labels = count_bk) +
+  labs(title = "Which customers are behaving unlike their forecast?",
+       subtitle = sprintf("%d of %d customers flagged (%d unusually high). Grey band = normal range (±3 SD)",
+                          n_flag, nrow(ext_val), n_high),
+       x = "Forecast transactions (next 3 months)",
+       y = "Actual transactions (next 3 months)",
+       colour = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+library(patchwork)
+
+set.seed(1234)
+
+# Forecast range of the flagged customers, so normals are compared like-for-like
+flag_range <- ext_val %>% filter(flag != "Normal") %>%
+  summarise(lo = quantile(pred_final, 0.05), hi = quantile(pred_final, 0.95))
+
+profile_ids <- bind_rows(
+  ext_val %>% filter(flag != "Normal") %>% select(UniqueID, flag),
+  ext_val %>% filter(flag == "Normal",
+                     between(pred_final, flag_range$lo, flag_range$hi)) %>%
+    slice_sample(n = 300) %>% select(UniqueID, flag)) %>%
+  mutate(group = case_when(str_detect(flag, "high") ~ "Unusually high",
+                           str_detect(flag, "low")  ~ "Unusually low",
+                           TRUE                     ~ "Normal"),
+         group = factor(group, levels = c("Normal", "Unusually high", "Unusually low")))
+
+count(profile_ids, group)
+
+profile_txn <- txn_recent %>%                      # last 12 months before the window
+  filter(UniqueID %in% profile_ids$UniqueID) %>%
+  select(UniqueID, TransactionDate, TransactionAmount) %>%
+  collect()
+
+profile <- profile_txn %>%
+  mutate(day = as.Date(TransactionDate)) %>%
+  group_by(UniqueID) %>%
+  summarise(peak_daily_txns = max(table(day)),
+            median_gap_days = median(as.numeric(diff(sort(day)))),
+            median_abs_amt  = median(abs(TransactionAmount), na.rm = TRUE),
+            max_abs_amt     = max(abs(TransactionAmount), na.rm = TRUE),
+            .groups = "drop") %>%
+  left_join(select(profile_ids, UniqueID, group), by = "UniqueID")
+
+cols <- c("Normal" = "grey60", "Unusually high" = "red", "Unusually low" = "blue")
+
+p_red <- profile %>% filter(group != "Unusually low") %>%
+  ggplot(aes(group, peak_daily_txns, fill = group)) + geom_boxplot(show.legend = FALSE) +
+  scale_fill_manual(values = cols) + scale_y_log10() +
+  labs(title = "Red: how bursty?", x = NULL, y = "Most transactions in one day")
+
+p_blue <- profile %>% filter(group != "Unusually high") %>%
+  ggplot(aes(group, max_abs_amt, fill = group)) + geom_boxplot(show.legend = FALSE) +
+  scale_fill_manual(values = cols) + scale_y_log10() +
+  labs(title = "Blue: how large?", x = NULL, y = "Largest single payment (R)")
+
+p_red + p_blue
+
+```
+
+When we think of how we can actually use these results in a business context two use cases immediate jump out: 
+
+  1) How can we use projected transaction count to tailor transaction fee rates 
+  2) How can we use projected transaction count to detect fraud 
+  
+Since we do not actually know the baseline transaction overhead for Nedbank it's a bit difficult to use our findings to help inform the business decision, how ever theoretically we could use this baseline value and find the upper bound of a 90% (or similar valued) prediction interval, and then calculate a profit margin based off of this value or similar.
+
+**Fraud detection:** Residual red dots represent customers with far more transactions than forecast, whereas Residual blue dots represent customers with far fewer transactions than forecast. 
+
+For red dots (far more transactions than expected) we should investigate further into the windows between payments, since many payments in a short period of time could be a flag for an automated attack. From our fraud investigation box plots, we can see that RED customers ( customers with unusually high numbers of transactions) have a LOWER grouping/bunching/ peak of transactions in a single day, implying their high volume of transactions are generally spread out so this is likely NOT fraud.
+
+For the blue dots (far fewer transactions than forecast) we should investigate the size of the payments made since very high-value payout could point to fraud and we shouldn't wrongly be suspicious of simply dormant or inactive accounts. From our fraud investigation box plots, we can see that BLUE customers (unusually low number of transactions) aren't working with huge or unusually large amounts which implies they're likely just inactive or dormant spenders, not malicious.
+
+---
