@@ -1,0 +1,730 @@
+---
+title: "EDA and Data Cleaning"
+author: "Maryam Abrahams"
+format: html
+editor: visual
+---
+
+# Zindi Nedbank Transaction Number Forecasting Assignment - First Pass
+
+## Loading data
+
+```{r, message=FALSE}
+
+library(tidyverse)
+library(arrow)
+library(lubridate)
+library(fixest)
+
+data_directory = "C:/Users/User/Documents/Modelling Assignment/data"
+
+unsplit_train = read.csv(file.path(data_directory,
+                                   "Train.csv"), 
+                         header = TRUE)
+variable_names = read.csv(file.path(data_directory,
+                                    "VariableDefinitions.csv"), 
+                           header = TRUE)
+
+test = read.csv(file.path(data_directory,
+                                    "Test.csv"), 
+                           header = TRUE)
+
+unsplit_txn = read_parquet(file.path(data_directory,
+                                    "transactions_features.parquet"),
+                           header = TRUE)
+unsplit_fin = read_parquet(file.path(data_directory,
+                                    "financials_features.parquet"),
+                           header = TRUE)
+unsplit_demo = read_parquet(file.path(data_directory,
+                                    "demographics_clean.parquet"),
+                           header = TRUE)
+```
+
+```{r, results='hide'}
+
+head(unsplit_train)
+head(variable_names)
+
+head(unsplit_txn)
+head(unsplit_fin)
+head(unsplit_demo)
+
+```
+
+## Joining tables and Validation splits
+
+### 
+
+```{r}
+
+## Claude AI ____________________________________________________________
+
+# Split customers first (features get attached later via build_master)
+set.seed(1234)
+train_idx <- sample(seq_len(nrow(unsplit_train)), size = 0.7 * nrow(unsplit_train))
+train_ids <- unsplit_train[train_idx, ]
+val_ids   <- unsplit_train[-train_idx, ]
+
+txn_ds <- open_dataset(file.path(data_directory, "transactions_features.parquet"))
+
+txn_monthly_acct <- txn_ds %>%
+  mutate(txn_year  = year(TransactionDate),
+         txn_month = month(TransactionDate)) %>%
+  group_by(UniqueID, AccountID, txn_year, txn_month) %>%
+  summarise(
+    n_txn   = n(),
+    amt_sum = sum(TransactionAmount, na.rm = TRUE),
+    amt_n   = sum(as.integer(!is.na(TransactionAmount))),
+    bal_sum = sum(StatementBalance, na.rm = TRUE),
+    bal_n   = sum(as.integer(!is.na(StatementBalance)))
+  ) %>%
+  collect() %>%
+  ungroup()
+
+# Customer x month panel. Column renamed to `ym` to avoid clashing with lubridate::month()
+txn_history_all <- txn_monthly_acct %>%
+  group_by(UniqueID, txn_year, txn_month) %>%
+  summarise(n_txn = sum(n_txn), .groups = "drop") %>%
+  mutate(ym = make_date(txn_year, txn_month, 1)) %>%
+  select(UniqueID, ym, n_txn)
+
+all_months <- seq(min(txn_history_all$ym), max(txn_history_all$ym), by = "month")
+
+txn_history_all <- txn_history_all %>%
+  complete(UniqueID, ym = all_months, fill = list(n_txn = 0)) %>%
+  group_by(UniqueID) %>%
+  mutate(first_active = min(ym[n_txn > 0]),
+         last_active  = max(ym[n_txn > 0]),
+         pre_tenure   = ym < first_active) %>%
+  ungroup() %>%
+  mutate(moy = month(ym),                                    # month of year, 1-12
+         t   = interval(min(ym), ym) %/% months(1))          # linear time index
+
+keep_pre_tenure <- FALSE
+
+panel <- if (keep_pre_tenure) txn_history_all else filter(txn_history_all, !pre_tenure)
+panel <- panel %>% filter(ym >= ymd("2013-01-01"))   # drop partial Dec 2012
+```
+
+```{r}
+
+pop <- panel %>%
+  group_by(ym) %>%
+  summarise(total_txn        = sum(n_txn),
+            customers_in_pop = n_distinct(UniqueID),
+            mean_per_cust    = mean(n_txn),
+            .groups = "drop")
+
+pop %>%
+  pivot_longer(c(total_txn, customers_in_pop, mean_per_cust)) %>%
+  ggplot(aes(ym, value)) +
+  annotate("rect", xmin = ymd(c("2013-11-01", "2014-11-01")),
+           xmax = ymd(c("2014-01-31", "2015-01-31")),
+           ymin = -Inf, ymax = Inf, alpha = 0.15) +       # shaded Nov-Jan windows
+  geom_line() + geom_point(size = 0.8) +
+  facet_wrap(~ name, ncol = 1, scales = "free_y") +
+  labs(x = NULL, y = NULL, title = "Totals vs per-customer: is growth behaviour or headcount?")
+
+```
+
+##### Graph Analysis 1:
+
+From the totals vs per customer growth charts there are a couple of important insights we can extract.
+
+1)  Observations before 2013 seem to be very clearly outlying , so it is likely worthwhile to remove values predating 2013.
+2)  Cumulative customer headcount over the months grows linearly excluding observations before 2013
+3)  There does seem to be a decently notable seasonal component to our data with a lot of transaction number in the November/December holiday months increasing and then dropping off in "Janu and Febu-worry" then picking up again. Seen both in the mean transaction counts across the population as well as the totals. because of the scale of the graph its not super easy to see but definitely worth considering. Across years mean transaction number seems to be roughly the same though but I think the scale is blurring any clear trend line results.
+4)  Mean monthly transactions per customer fluctuates a lot month to month, however there is definitely a considerable holiday pattern as mentioned from before, otherwise no clear decernable pattern from the other months. Transaction totals reflect this but scale with customer headcount/ the population size over time.
+
+```{r}
+
+ref_month <- 10 
+
+m_pooled <- feols(log1p(n_txn) ~ i(moy, ref = ref_month) + t,            data = panel)
+m_fe     <- feols(log1p(n_txn) ~ i(moy, ref = ref_month) + t | UniqueID, data = panel)
+m_pois   <- fepois(n_txn       ~ i(moy, ref = ref_month) + t | UniqueID, data = panel)
+
+etable(m_pooled, m_fe, m_pois)
+iplot(list(m_pooled, m_fe, m_pois), main = "Month-of-year effects vs reference month")
+legend("bottomleft", legend = c("Pooled OLS (log1p)", "Customer FE OLS (log1p)", "Customer FE Poisson"),
+       col = 1:3, pch = 20, bty = "n")
+
+```
+
+##### Graph Analysis 2:
+
+With October (month 10) as a reference month, since we want predictions for transaction number during year end: November, December, January.
+
+Most months transaction numbers stay relatively consistent with Octobers'. Since we're modelling count data we use a Poisson distribution, so all our estimates in the graph are on the log-scale.
+
+(Black dots) Our Pooled Ordinary least squares beta coefficient tracks the aggregated transaction number across customers for each month, so mixing people together so that we can see the underlying population trend.
+
+(Red dots) Customer Fixed effects estimates, treats each customer as its own baseline, so it serves to show on average how customers compare against themselves only - like a paired t test. We can see that across all months the red dots are only slightly lesser than black dots and with much smaller variation.
+
+(Green dots) Same as our red dots except on the Poisson scale with a log link to help with interpretability.Our green dots are consistently lower than the black dots except for months with transaction number roughly the same as October's (April, May, July, August, September, November) where it only on the lower bound of the CI range for the black dots. This implies that The raw population means tend to overestimate customer transaction number during the year compared to a customer against themselves.
+
+**Months with points above October:** December - significantly so, even when accounting for variation March - significantly so, even when accounting for variation
+
+**Months with points below October:** January - significantly so, even when accounting for variation February - significantly so, even when accounting for variation June - significantly so, even when accounting for variation
+
+These findings reinforce our findings from graph analysis one.
+
+```{r}
+
+## Claude AI ____________________________________________________________
+
+window_sum <- function(df, start, n_months = 3) {
+  df %>%
+    filter(ym >= start, ym < start %m+% months(n_months)) %>%
+    group_by(UniqueID) %>%
+    summarise(cnt = sum(n_txn), months_obs = n(), .groups = "drop") %>%
+    filter(months_obs == n_months)      # only customers observed for the full window
+}
+
+seasons <- tibble(season    = c("2013/14", "2014/15"),
+                  pre_start = ymd(c("2013-08-01", "2014-08-01")),   # Aug-Oct
+                  hol_start = ymd(c("2013-11-01", "2014-11-01")))   # Nov-Jan
+
+holiday_lift <- pmap_dfr(seasons, function(season, pre_start, hol_start) {
+  inner_join(window_sum(panel, pre_start) %>% select(UniqueID, pre = cnt),
+             window_sum(panel, hol_start) %>% select(UniqueID, hol = cnt),
+             by = "UniqueID") %>%
+    mutate(season = season, log_lift = log1p(hol) - log1p(pre))
+})
+
+# The table Graph Analysis 3 refers to (mean_lift)
+holiday_lift %>%
+  group_by(season) %>%
+  summarise(n = n(), mean_lift = mean(log_lift), median_lift = median(log_lift),
+            multiplier = exp(mean_lift))
+
+## Claude AI ____________________________________________________________
+
+## Claude AI ____________________________________________________________
+
+ggplot(holiday_lift, aes(log1p(pre), log1p(hol))) +
+  geom_point(alpha = 0.15) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +              # no change
+  geom_abline(aes(slope = 1, intercept = mean(log_lift)), colour = "red") + # shared lift
+  geom_smooth(method = "lm", se = FALSE, colour = "blue") +                 # actual fit
+  facet_wrap(~ season) +
+  labs(title = "Holiday window vs preceding 3 months, per customer (log1p scale)",
+       subtitle = "Dashed: no change. Red: everyone lifted by the same multiplier. Blue: what the data does",
+       x = "log1p(Aug-Oct count)", y = "log1p(Nov-Jan count)")
+
+## Claude AI ____________________________________________________________
+```
+
+##### Graph Analysis 3:
+
+With these scatterplots we're trying to answer the question, is transaction rate unique amongst individual customers or rather is there one overarching and clear trend. And does the holiday period, which we're interested in predicting, scale everyone's rate up by the same factor.
+
+In both years red and blue are practically the same, so one shared holiday multiplier is sufficient for everyone. Blue's slope is just under 1, but that's most likely regression to the mean (attenuation bias from noisy Aug–Oct counts) rather than light users actually lifting more. Red also basically sits on the dashed line (see mean_lift in the table), so the average holiday lift is close to 0 and Nov–Jan behaves like "the last 3 months again".
+
+The teardrop shape points to non-constant variance across the residuals (heteroscedasticity) and it is what a Poisson process predicts, since $\text{Var}(\log X) \approx 1/\lambda$: light users are noisier, so their individual lifts can't be trusted and they'll drive most of our RMSLE error. The clustering on the axes is customers switching on or off, which a linear trend can't capture, so we should flag dormant customers as a feature.
+
+Importantly this goes to show that one "shared holiday lift" affects everyone, instead of necessarily every individual customer having their own season shape. Because of this we won't necessarily have to have separate coefficients for each of the November, December, and January months then sum each months total to find a final total, instead applying a single "holiday" multiplier to the time period is sufficient, helping to reduce complexity, trading off the finer details. Since everyone shares roughly the same holiday pattern.
+
+$$\hat{y}_i \approx \lambda_i s_{Nov} + \lambda_i s_{Dec} + \lambda_i s_{Jan} = \lambda_i \underbrace{(s_{Nov} + s_{Dec} + s_{Jan})}_{\text{one combined multiplier}}$$ **From our table:**
+
+![](Screenshots/mean%20lift%20table.png)
+
+For each customer we found their mean "holiday lift" by looking at how much their holiday 3 months (Nov-Jan transaction count) differed from their previous 3 months since our EWMA (exponentially weighted moving average prioritizes the 3 most recent months of transaction history) on the log scale. Then from their we were able to find our multiplier values for 2013/14 and 2014/15, both of which are $\approx 1.02$ which is a $\approx 2%$ holiday increase in transactions compared to earlier in the year. It's worthwhile noting that the multiplier is slightly higher in 2014/15 then in 2013/14 so since we kind of throw this information away in our base model its worthwhile revisiting the question later on, on whether or not customers were less trigger happy with their transactions in earlier years.
+
+```{r}
+
+rmsle <- function(y, yhat) sqrt(mean((log1p(yhat) - log1p(y))^2))
+
+# k = months back from cutoff (0 = cutoff month); weights (1-alpha)^k, normalised
+# alpha = 0 -> plain mean over the lookback; alpha = 1 -> cutoff month only
+ewma_level <- function(df, cutoff, alpha, lookback = Inf) {
+  df %>%
+    filter(ym <= cutoff) %>%
+    mutate(k = interval(ym, cutoff) %/% months(1)) %>%
+    filter(k < lookback) %>%
+    group_by(UniqueID) %>%
+    summarise(level = sum((1 - alpha)^k * n_txn) / sum((1 - alpha)^k), .groups = "drop")
+}
+
+# DECISION 3: grid of alphas, and how far back the EWMA looks
+alphas   <- seq(0, 1, by = 0.05)
+lookback <- Inf
+
+# DECISION 4: how to summarise the seasonal lift (mean vs median; pooled vs by group).
+# Only 2013/14 is used here: the backtest can't see the future.
+bt_lift <- holiday_lift %>% filter(season == "2013/14") %>% pull(log_lift) %>% mean()
+
+bt_cutoff <- ymd("2014-10-01")
+
+# Common customer set: full Aug-Oct 2014 history AND full Nov 2014-Jan 2015 outcome
+bt_base <- window_sum(panel, ymd("2014-11-01")) %>% select(UniqueID, actual = cnt) %>%
+  inner_join(window_sum(panel, ymd("2014-08-01")) %>% select(UniqueID, last3 = cnt),
+             by = "UniqueID") %>%
+  left_join(window_sum(panel, ymd("2013-11-01")) %>% select(UniqueID, last_year = cnt),
+            by = "UniqueID")
+
+baselines <- c(
+  last_3m              = rmsle(bt_base$actual, bt_base$last3),
+  same_window_last_yr  = with(drop_na(bt_base), rmsle(actual, last_year))   # smaller subset!
+)
+baselines
+
+bt_results <- map_dfr(alphas, function(a) {
+  ewma_level(panel, bt_cutoff, a, lookback) %>%
+    inner_join(bt_base, by = "UniqueID") %>%
+    summarise(alpha       = a,
+              no_season   = rmsle(actual, 3 * level),
+              with_season = rmsle(actual, pmax(expm1(log1p(3 * level) + bt_lift), 0)))
+})
+
+bt_results %>%
+  pivot_longer(-alpha, names_to = "model", values_to = "rmsle") %>%
+  ggplot(aes(alpha, rmsle, colour = model)) +
+  geom_line() + geom_point() +
+  geom_hline(yintercept = baselines["last_3m"], linetype = "dashed") +
+  labs(title = "Backtest: forecast Nov 2014-Jan 2015 from data up to Oct 2014",
+       subtitle = "Dashed = naive 'next 3m = last 3m'")
+```
+
+```{r}
+
+real_lift <- holiday_lift %>% filter(season == "2014/15") %>% pull(log_lift) %>% mean()  # DECISION 4 again
+
+real_results <- map_dfr(alphas, function(a) {
+  train_ids %>%
+    select(UniqueID, next_3m_txn_count) %>%
+    left_join(ewma_level(panel, ymd("2015-10-01"), a, lookback), by = "UniqueID") %>%
+    mutate(level = replace_na(level, 0)) %>%     # DECISION 5: no history -> predict 0?
+    summarise(alpha       = a,
+              no_season   = rmsle(next_3m_txn_count, 3 * level),
+              with_season = rmsle(next_3m_txn_count, pmax(expm1(log1p(3 * level) + real_lift), 0)))
+})
+
+real_results %>%
+  pivot_longer(-alpha, names_to = "model", values_to = "rmsle") %>%
+  ggplot(aes(alpha, rmsle, colour = model)) + geom_line() + geom_point() +
+  labs(title = "Real target (train IDs): Nov 2015-Jan 2016")
+
+```
+
+##### Graph Analysis 4:
+
+**Backtest and Real Target, RMSLE vs** $\alpha$: In both the backtest and the real target, RMSLE is minimised at the same smoothing parameter $\alpha \approx 0.35$, meaning roughly 75% of the weight goes to a customer's last 3 months. So recent behaviour is the best predictor, but a bit of older history helps smooth out noise. The fact that the same $\alpha$ wins in two different years tells us this isn't a fluke. The seasonal and non-seasonal curves practically overlap, so the holiday adjustment adds nothing. This lines up with Graph 2: seasonality is really just a December spike, and over a 3-month window it gets averaged out by a quieter November and January, so the Nov–Jan total looks a lot like any other 3 months. So even though the pattern is real because of the "up-down" nature of holiday window transactions, since we're looking at the sum of transactions over the holiday period, our seasonal component essentially gets aggregated away during the period which is why our raw EWMA approach is almost equally effective according to our RMSLE.
+
+| Month Back            |    Weight     |
+|:----------------------|:-------------:|
+| Last Month            | $\approx 35%$ |
+| 2nd Last Month        | $\approx 23%$ |
+| 3rd Last Month        | $\approx 15%$ |
+| Older Months Combined | $\approx 27%$ |
+
+#### Section Summary:
+
+Ok so from our very basics of the parsing as well as our README we can see a couple things about the participant files and our actual end goal. We have 8360 customers who each have a unique ID string and then their next 3 month transaction count. And then using the training data we of course want to predict the test data outputs. Importantly, the features are not actually part of the training data csv which is why its suggested that we join the transaction features, financials features and demographics features to the data so that we can use it for modelling purposes. This is already set up for us in the starter notebook in python but ofcourse for R we kind have to change things up a bit.
+
+So we lowkey don't really need the variable names stuff since its just explanation to help us with the work we're doing. And I'll use a standard 70/30 training validation split before testing my model on the test data much later.
+
+| TSN                         |        FIN        |                         DEMO |
+|:----------------------------|:-----------------:|-----------------------------:|
+| UniqueID                    |     UniqueID      |                     UniqueID |
+| AccountID                   |     AccountID     |                    BirthDate |
+| TransactionDate             |      RunDate      |                       Gender |
+| TransactionAmount           |      Product      |               IncomeCategory |
+| TransactionTypeDescription  | NetInterestIncome |               CustomerStatus |
+| TransactionBatchDescription |        \-         |                   ClientType |
+| StatementBalance            |        \-         |                MaritalStatus |
+| IsDebitCredit               |        \-         |           OccupationCategory |
+| ReversalTypeDescription     |        \-         |             IndustryCategory |
+| \-                          |        \-         |          CustomerBankingType |
+| \-                          |        \-         |    CustomerOnboardingChannel |
+| \-                          |        \-         |          ResidentialCityName |
+| \-                          |        \-         |       CountryCodeNationality |
+| \-                          |        \-         |            AnnualGrossincome |
+| \-                          |        \-         |                LowIncomeFlag |
+| \-                          |        \-         | CertificationTypeDescription |
+| \-                          |        \-         |            ContactPreference |
+
+**Train data:** UniqueID, next_3m_txn_count
+
+It's clear to see that our response variable is next_3m_txn_count, of which each is associated with a UniqueID. So we want to collate some sort of "transaction history" per unique ID as our primary sort of covariate and then from there we can start introducing the financials and demographics datasets.
+
+Firstly we want to create a per-customer transaction history which comes directly from the transactions features. Importantly in the transactions features table one UniqueID can have multiple AccountIDs and in turn one AccountID is responsible for multiple transactions. But because there are over 18 million transactions for speed reasons we can't necessarily afford to pass the txn data table multiple times, and rather we should immediately fashion a transaction history table, to instead work with and query the $\approx 12000$ unique users instead. Since our response concerns the transaction predictions for unique users not unique accounts.
+
+Our original approach first was to join all three data sets into one master table by Unique ID, but that lead to aggregating a lot of the transaction features data because the repetition of the UniqueIDs across it is so much more extensive. Because of this collapsing the time dimension made us lose some valuable information since of course a customer who's been with the team longer has had more total transactions, which is not necessarily representative of their monthly average transaction history, on top of that since we're predicting the next 3 months we might want to consider the sort of time series component of our data like proportionally weighting more recent transactions towards a more exponentially weighted moving average. The intuition behind this is that recent transaction number might be more indicative of future transaction number than older transaction values, however it might also be worthwhile fitting some sort of time series regression line on the transactions before performing our joins to see if there's some sort of seasonality over the year to consider.
+
+Throughout the code there are a few important decisions we made:
+
+1)  By far the most influential was removing entries which predate 2013, they were unfairly skewing our data since they were very high leverage outlying points from the singular December from before 2013, the data only had one 2012 December in total so the sample size for this month was far too small to be considered informative. We identified this first in our Total per Customer curves. On top of this we have also cleaned any made-up months before each customer joined.
+
+![Previous curves](Screenshots/Total%20per%20customer%20curves%20with%20outliers.png)
+
+2)  From our interpretation of the scatterplot graphs, we're assuming the holiday multiplier is the same across all customers. We haven't yet checked whether it differs by demographic or financial groups, so this is an assumption we can revisit once those features are joined, and we can always add that sort of complexity back later in the process.
+
+3)  From our last two plots, we found that despite their definitely being a seasonal component within our data, because we're aggregating all month counts over the holiday period to a single count, we find that end of year and beginning of year transactions across customers tends to even out and the presence of a 2% "holiday" lift is small enough to not have had a significant effect on our RMSLE and thus ignore.
+
+## Our first Naive model
+
+```{r}
+
+## Claude AI ____________________________________________________________
+
+best_alpha <- real_results %>% slice_min(no_season, n = 1) %>% pull(alpha)  # chosen on train IDs
+cutoff     <- ymd("2015-10-01")   # last observed month
+best_alpha
+
+# One row per customer. k = months back from Oct 2015, weight = (1 - alpha)^k
+hist_features <- panel %>%
+  filter(ym <= cutoff) %>%
+  mutate(k = interval(ym, cutoff) %/% months(1)) %>%
+  group_by(UniqueID) %>%
+  summarise(
+    lifetime_total = sum(n_txn),                                              # raw total
+    lifetime_mean  = mean(n_txn),                                             # raw mean (alpha = 0)
+    ewma_level     = sum((1 - best_alpha)^k * n_txn) / sum((1 - best_alpha)^k),  # EWMA
+    .groups = "drop"
+  )
+
+build_naive <- function(ids) {
+  ids %>%
+    left_join(hist_features, by = "UniqueID") %>%
+    mutate(across(c(lifetime_total, lifetime_mean, ewma_level), ~ replace_na(.x, 0)),
+           pred_naive = 3 * ewma_level)               # y_hat = 3 x EWMA level
+}
+
+naive_train <- build_naive(train_ids)
+naive_val   <- build_naive(val_ids)
+
+head(naive_train)
+
+## Claude AI ____________________________________________________________
+```
+
+| Column | Formula | Explanation |
+|:---------------------|:--------------------------:|---------------------:|
+| UniqueId | given | Identifier |
+| next_3m_txn_count | given | Response |
+| lifetime_total | $\sum_{k=0}^{K_i} n_{i,k}$ | grand total transactions for customer i |
+| lifetime_mean | $\dfrac{1}{K_i+1}\sum_{k=0}^{K_i} n_{i,k}$ | average transactions per month with all months weighted equally for customer i |
+| ewma_level | $\dfrac{\sum_{k=0}^{K_i} (1-\alpha)^k \, n_{i,k}}{\sum_{k=0}^{K_i} (1-\alpha)^k}$ | weighted average per month for customer i |
+| pred_naive | $3 \times \text{ewma\_level}_i$ | forecast value - monthly rate \* 3 for holiday period months |
+
+for: i -\> customer i k -\> month k, counted backwards from October 2015 n\_{i, k} -\> How many transactions customer i made in month k K_i -\> How many months customer i's history consists of $alpha$ -\> rate of decay for older months
+
+NB: Customers with no transaction history have 0 forecast transactions and life_time mean = ewma_level with $\alpha = 0$.
+
+#### Our base model:
+
+```{r}
+
+## Claude AI ____________________________________________________________
+
+score_methods <- function(df, set) {
+  y <- df$next_3m_txn_count
+  tibble(set    = set,
+         method = c("Raw lifetime total", "3 x lifetime mean", "3 x EWMA"),
+         rmsle  = c(rmsle(y, df$lifetime_total),
+                    rmsle(y, 3 * df$lifetime_mean),
+                    rmsle(y, df$pred_naive)))
+}
+
+bind_rows(score_methods(naive_train, "train"),
+          score_methods(naive_val,   "val"))
+
+ggplot(naive_val, aes(log1p(pred_naive), log1p(next_3m_txn_count))) +
+  geom_point(alpha = 0.15) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "red", lwd = 1) +
+  geom_smooth(method = "lm", se = FALSE, colour = "blue") +
+  labs(title = "Naive EWMA model: predicted vs actual (validation IDs, log1p scale)",
+       subtitle = sprintf("alpha = %.2f | RMSLE = %.3f | red = perfect prediction, blue = fitted line",
+                          best_alpha, rmsle(naive_val$next_3m_txn_count, naive_val$pred_naive)),
+       x = "log1p(predicted)", y = "log1p(actual)")
+
+## Claude AI ____________________________________________________________
+
+```
+
+$$\hat{y}_i = 3 \cdot \frac{\sum_{k=0}^{K_i} (1-\alpha)^k \, n_{i,k}}{\sum_{k=0}^{K_i} (1-\alpha)^k}, \qquad \alpha = 0.35\text{–}0.40 \text{ (chosen by backtest)}$$
+
+From our analysis, our base model from which we'll inform our regression is fairly simple exponential smoothing. It's a linear model based off of an exponentially weighted moving average of past transaction counts per customer, which favors the information of the most recent 3 month transactions over other those of historic months. It is not a regression model because the weights have been fixed by our formula instead of necessarily fit to the target.
+
+#### Our regression model:
+
+```{r}
+
+## Claude AI ____________________________________________________________
+
+library(patchwork)   # install.packages("patchwork") if needed
+
+# Fit on train: log1p(actual) = b0 + b1 * log1p(EWMA level)
+calib <- lm(log1p(next_3m_txn_count) ~ log1p(ewma_level), data = naive_train)
+summary(calib)
+b <- coef(calib)
+
+# Predict on both sets (back-transform from log1p scale; can't go below 0)
+naive_train <- naive_train %>% mutate(pred_calib = pmax(expm1(predict(calib, newdata = naive_train)), 0))
+naive_val   <- naive_val   %>% mutate(pred_calib = pmax(expm1(predict(calib, newdata = naive_val)),   0))
+
+# Left: what the model learned (train). Right: how it holds up on unseen customers (val)
+p_train <- ggplot(naive_train, aes(log1p(ewma_level), log1p(next_3m_txn_count))) +
+  geom_point(alpha = 0.15) +
+  geom_abline(intercept = b[1], slope = b[2], colour = "blue", linewidth = 1) +
+  labs(title = "Train: fitted regression",
+       subtitle = sprintf("b0 = %.3f, b1 = %.3f", b[1], b[2]),
+       x = "log1p(EWMA monthly level)", y = "log1p(actual next 3m count)")
+
+p_val <- ggplot(naive_val, aes(log1p(ewma_level), log1p(next_3m_txn_count))) +
+  geom_point(alpha = 0.15) +
+  geom_abline(intercept = b[1], slope = b[2], colour = "blue", linewidth = 1) +
+  labs(title = "Validation: same line, unseen customers",
+       subtitle = sprintf("RMSLE = %.3f", rmsle(naive_val$next_3m_txn_count, naive_val$pred_calib)),
+       x = "log1p(EWMA monthly level)", y = NULL)
+
+p_train + p_val
+
+# Final scores
+final_scores <- tibble(
+  model = c("Naive: 3 x EWMA", "Regression on log1p(EWMA level)"),
+  train = c(rmsle(naive_train$next_3m_txn_count, naive_train$pred_naive),
+            rmsle(naive_train$next_3m_txn_count, naive_train$pred_calib)),
+  val   = c(rmsle(naive_val$next_3m_txn_count,   naive_val$pred_naive),
+            rmsle(naive_val$next_3m_txn_count,   naive_val$pred_calib))
+)
+final_scores
+
+```
+
+$$\log(1+y_i) = \beta_0 + \beta_1 \log(1+\text{level}_i) + \varepsilon_i$$ It is clear that our base model lies slightly off of our perfect prediction line ( the red dashed line), but we can simply fit the line of best fit using regression. Our response variable, $\log(1+y_i)$ has $y_i$ = next_3m_count, and we fit this against our EWMA monthly level as previously discussed. This regression approach offers a marginally better RMSLE compared to our fixed value approach as expected from our interpretation of our first naive model scatterplot.
+
+#### Final Validation RMSLE: 0.4180879
+
+```{r, echo=FALSE}
+# For part 2
+
+write.csv(train_ids, file.path(data_directory, "split_train_ids.csv"), row.names = FALSE)
+write.csv(val_ids,   file.path(data_directory, "split_val_ids.csv"),   row.names = FALSE)
+
+```
+
+## Extended regression: adding the CatBoost features
+
+CatBoost (val RMSLE 0.393 vs 0.418) showed that some non-history features add information on top of the EWMA level. By throwing our data into this boosting model, which was able to learn some predictive relationships on top of transaction history alone, we have been able to better minimize our model RMSLE.
+
+It's worthwhile noting that the best RMSLE achieved in the competition itself was only around 0.36, so additional tweaking and optimization of our model is sure to only bring us diminishing returns proportional to our time spend. It's also worthwhile noting that spending the extra time really thinking through how to setup our baseline model gave us a really good foundation for modelling the problem overall. And despite incorporating the power of an entirely different modelling technique, we were only able  to improve our model RMSLE by about 0.02.
+
+The main purpose of incorporating our boosting algorithm was to better inform our predictions by considering financial, demographic as well as qualitative data relating to all our transactions instead of raw counts alone, which are the strongest predictor of future transaction count.
+
+In our python notebook important cleaning decisions made were to: 
+  1) Not consider customers outside a valid age range of: 16-100 since children nor the very elderly likely bank for themselves and thus their age related data is likely incorrect since a differently age parent, guardian, or caretaker is likely transacting on their behalf.
+  2) we only consider behavioral features of the transaction data for 12 months prior to our holiday period (Since by the very premise of our EWMA they're barely informative so we're making a space, time, and accuracy trade-off )
+
+---
+
+**Claude code:**
+
+
+```{r}
+
+## Claude AI ____________________________________________________________
+
+library(splines)
+
+# Behavioural features: last 12 months before the cutoff (Nov 2014 - Oct 2015)
+txn_recent <- txn_ds %>%
+  filter(year(TransactionDate) * 12 + month(TransactionDate) >= 2014 * 12 + 11)   # avoids timezone mismatches
+
+behav_features <- txn_recent %>%
+  group_by(UniqueID) %>%
+  summarise(debit_share = mean(as.numeric(coalesce(TransactionAmount < 0, FALSE))),
+            n_txn_types = n_distinct(TransactionTypeDescription)) %>%
+  collect()
+
+top_type <- txn_recent %>%
+  count(UniqueID, TransactionTypeDescription) %>%
+  collect() %>%
+  group_by(UniqueID) %>%
+  slice_max(n, n = 1, with_ties = FALSE) %>%           # most frequent type = mode
+  ungroup() %>%
+  select(UniqueID, top_txn_type = TransactionTypeDescription)
+
+# Financial features: snapshots up to the cutoff
+fin_features <- unsplit_fin %>%
+  filter(as.Date(RunDate) <= ymd("2015-10-31")) %>%
+  group_by(UniqueID) %>%
+  summarise(fin_months = n_distinct(RunDate),                                     # snapshot tenure
+            nii_latest = sum(NetInterestIncome[RunDate == max(RunDate)], na.rm = TRUE),
+            .groups = "drop")
+
+# Demographics: impossible ages -> NA (same rule as the notebook)
+demo_vars <- c("CustomerBankingType", "ClientType", "LowIncomeFlag", "MaritalStatus",
+               "CustomerOnboardingChannel", "ContactPreference", "IndustryCategory",
+               "Gender", "CertificationTypeDescription")
+
+demo_features <- unsplit_demo %>%
+  mutate(age = as.numeric(ymd("2015-10-31") - as.Date(BirthDate)) / 365.25,
+         age = if_else(between(age, 16, 100), age, NA_real_)) %>%
+  select(UniqueID, age, all_of(demo_vars))
+
+build_master_r <- function(ids) {
+  build_naive(ids) %>%
+    left_join(behav_features, by = "UniqueID") %>%
+    left_join(top_type,       by = "UniqueID") %>%
+    left_join(fin_features,   by = "UniqueID") %>%
+    left_join(demo_features,  by = "UniqueID") %>%
+    mutate(has_financials = as.integer(!is.na(fin_months)),
+           fin_months     = replace_na(fin_months, 0),
+           nii_latest     = replace_na(nii_latest, 0),
+           n_txn_types    = replace_na(n_txn_types, 0),
+           top_txn_type   = replace_na(top_txn_type, "None"),   # no transactions in last 12m
+           age_missing    = as.integer(is.na(age)))
+}
+
+ext_train <- build_master_r(train_ids)
+ext_val   <- build_master_r(val_ids)
+
+## Claude AI ____________________________________________________________
+```
+
+**Preparing the features for `lm()`.** Unlike CatBoost, `lm()` drops any row with an NA and can't predict for a category it never saw. So, using the **train** set only:
+
+- Missing numbers (age, debit_share) are filled with the train median, and age gets a missing flag.
+- Categories with fewer than 30 train customers are pooled into "Other". This stops coefficients from being fitted on a handful of people.
+- Each factor's reference level is its most common category. Every coefficient then reads as "compared to the typical customer".
+
+```{r}
+
+## Claude AI ____________________________________________________________
+
+cat_vars <- c("top_txn_type", demo_vars)
+
+# Returns a function that maps any vector onto the train-set levels
+make_lumper <- function(x, min_n = 30) {
+  x        <- replace_na(as.character(x), "Missing")
+  counts   <- table(x)
+  keep     <- names(counts)[counts >= min_n]
+  n_rare   <- sum(!x %in% keep)
+  fallback <- if (n_rare >= min_n) "Other" else names(which.max(counts))   # too few rare -> reference level
+  lvls     <- c(names(sort(counts[keep], decreasing = TRUE)), if (fallback == "Other") "Other")
+  function(z) {
+    z <- replace_na(as.character(z), "Missing")
+    factor(if_else(z %in% keep, z, fallback), levels = lvls)
+  }
+}
+
+lumpers <- map(set_names(cat_vars), ~ make_lumper(ext_train[[.x]]))
+medians <- list(age         = median(ext_train$age, na.rm = TRUE),
+                debit_share = median(ext_train$debit_share, na.rm = TRUE))
+
+prep <- function(df) {
+  df %>%
+    mutate(across(all_of(cat_vars), ~ lumpers[[cur_column()]](.x)),
+           age         = replace_na(age, medians$age),
+           debit_share = replace_na(debit_share, medians$debit_share))
+}
+
+ext_train <- prep(ext_train)
+ext_val   <- prep(ext_val)
+
+sapply(ext_train[cat_vars], nlevels)   # how many levels each factor kept
+
+## Claude AI ____________________________________________________________
+```
+
+**Claude code:**
+---
+
+**Final Model - best balance of our "null" and full models:**
+
+```{r}
+
+f_null <- log1p(next_3m_txn_count) ~ log1p(ewma_level)
+f_full <- update(f_null, . ~ . + top_txn_type + CustomerBankingType + asinh(nii_latest) +
+                   debit_share + ClientType + n_txn_types + LowIncomeFlag + MaritalStatus +
+                   CustomerOnboardingChannel + log1p(fin_months) + has_financials +
+                   ns(age, df = 3) + age_missing + ContactPreference + IndustryCategory +
+                   Gender + CertificationTypeDescription)
+
+m_null <- lm(f_null, data = ext_train)
+m_full <- lm(f_full, data = ext_train)
+
+anova(m_null, m_full) 
+
+term_tests <- drop1(m_full, test = "F") %>%
+  as.data.frame() %>%
+  rownames_to_column("term") %>%
+  as_tibble() %>%
+  filter(term != "<none>") %>%
+  rename(df = Df, ss = `Sum of Sq`, F = `F value`, p = `Pr(>F)`) %>%
+  mutate(significant = p < 0.05)
+
+term_tests %>% arrange(p)
+
+term_tests %>%
+  filter(term != "log1p(ewma_level)") %>%      # history dwarfs everything; analysed in Part 1
+  ggplot(aes(ss, reorder(term, ss), fill = significant)) +
+  geom_col() +
+  geom_text(aes(label = sprintf("p = %.3g", p)), hjust = -0.1, size = 3) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.25))) +
+  labs(x = "Sum of squares lost when the feature is dropped (log1p scale)", y = NULL,
+       fill = "p < 0.05",
+       title = "Unique contribution of each feature, given all the others (drop1 F-tests)")
+
+
+```
+
+```{r}
+
+keep_terms <- term_tests %>% filter(significant) %>% pull(term)
+f_final <- as.formula(paste("log1p(next_3m_txn_count) ~",
+                            paste(union("log1p(ewma_level)", keep_terms), collapse = " + ")))
+m_final <- lm(f_final, data = ext_train)
+
+f_final
+anova(m_final, m_full)   # p > 0.05 => the dropped features weren't pulling their weight
+
+pred_lm <- function(m, df) pmax(expm1(predict(m, newdata = df)), 0)
+
+model_scores <- tibble(
+  model = c("Null: log1p(EWMA) only", "Full: + 15 CatBoost features", "Final: significant features only"),
+  n_params = map_int(list(m_null, m_full, m_final), ~ length(coef(.x))),
+  train = map_dbl(list(m_null, m_full, m_final), ~ rmsle(ext_train$next_3m_txn_count, pred_lm(.x, ext_train))),
+  val   = map_dbl(list(m_null, m_full, m_final), ~ rmsle(ext_val$next_3m_txn_count,   pred_lm(.x, ext_val)))
+) %>%
+  add_row(model = "CatBoost (Python)", n_params = NA, train = 0.341, val = 0.393)
+model_scores
+
+# Backward elimination from the full model, never dropping the history term
+lower  <- ~ log1p(ewma_level)
+m_aic  <- step(m_full, scope = list(lower = lower), direction = "backward", trace = 0)
+m_bic  <- step(m_full, scope = list(lower = lower), direction = "backward",
+               k = log(nobs(m_full)), trace = 0)
+
+formula(m_aic); formula(m_bic)
+
+AIC(m_null, m_full, m_final, m_aic, m_bic)   # same response + same rows, so AICs are comparable
+
+ext_train <- ext_train %>% mutate(pred_final = pred_lm(m_final, ext_train))
+ext_val   <- ext_val   %>% mutate(pred_final = pred_lm(m_final, ext_val))
+
+scatter <- function(df, title) {
+  ggplot(df, aes(log1p(pred_final), log1p(next_3m_txn_count))) +
+    geom_point(alpha = 0.15) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "red", lwd = 1) +
+    geom_smooth(method = "lm", se = FALSE, colour = "blue") +
+    labs(title = title,
+         subtitle = sprintf("RMSLE = %.3f", rmsle(df$next_3m_txn_count, df$pred_final)),
+         x = "log1p(predicted)", y = "log1p(actual)")
+}
+
+scatter(ext_train, "Final model: train") + scatter(ext_val, "Final model: validation")
+
+
+
+```
+
+\begin{aligned}
+\log(1+\hat{y}_i) = \; & \beta_0 + \beta_1 \log(1+\text{level}_i) \\
+& + \sum_{j} \gamma_j \, \mathbb{1}[\text{TopTxnType}_i = j] + \sum_{k} \delta_k \, \mathbb{1}[\text{BankingType}_i = k] + \sum_{m} \kappa_m \, \mathbb{1}[\text{ClientType}_i = m] \\
+& + \theta \, \text{DebitShare}_i + \phi_1 \log(1+\text{FinMonths}_i) + \phi_2 \, \text{HasFin}_i + \sum_{r=1}^{3} \eta_r \, N_r(\text{age}_i)
+\end{aligned}
+
+

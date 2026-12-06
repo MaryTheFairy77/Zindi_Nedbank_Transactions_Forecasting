@@ -1,0 +1,10 @@
+data/
+.RData
+.Rhistory
+.Rproj.user/
+.ipynb_checkpoints/
+catboost_info/
+~$*
+*.crdownload
+*.html
+*_files/
