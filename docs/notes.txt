@@ -1,0 +1,46 @@
+regression splines, and overlapping sort of cumulative splits of our data
+XGBoost - don't worry about feature selection since they're basically tree methods with machine learning so covariance and correlation is not so much a problem
+Frank Harrol - regression modelling strategies
+Worthwhile looking into random forests 
+RFN - recency (how long since the last transaction) , frequency (how often do they tend to transact) , monetary value (what value when they transact) 
+
+Winning solution: 
+catboost + lightgbm
+trained on 350k rows using the rolling method introducing the customer a lot of times
+a bit of a risk of data leakage because of multiple overlapping months
+Used 394 features, using bagging of catboost and lightboost and tuned under optuna hyperparameter tuning under grouped CV with multiseed cross seed validation and multiple runs averaged
+The same customer has many "anchor" months, customer*month
+intentional weighting toward October 2015-10
+Importantly when having this kind of overlapping then it IS important to use a seasonality kinda trig variables baked into the panel
+They blended using weighted average ( but fitting the model again to choose the optimal weighting between the two) of predictions and multiseed ensemble
+
+overfitting shrinks your variance and increases your bias which is not ALWAYS an issue if the overall error is still small - with gradient boosting methods overfitting often doesn't happen if you're decently diligent with your test data and hyperparameter tuning.
+
+OPtuna is a model selection technique which helps reduce the overfit
+
+The winning team modelled on a log transform of the data to handle right skewed counts since we know counts over time - Poisson so we'd want to better centre it, it won't affect our "best guess" but it would affect our confidence intervals as well as the speed in which it gets to the optimal solution within fewer iterations 
+
+hyperparameter tuning - L1/L2 feature fraction, step size for boosting, depth, leaves, and min samples for tree structure, bagging fraction and row sampling 
+
+Feature engineering 
+Calendar and seasonality 
+recency weighted activity 
+trends and momentum 
+intra month timing 
+weekday/behavioural mix
+transaction amount etc.
+
+They include ALL plausibly useful features 
+let the trees decide the relevance
+and the time investment was mostly over feature engineering over feature selection since without a linear model prefiltering features is not so important 
+
+They used both a rolling window, as well as lag counts- as part of the seasonality compensation, lifetime totals, historical targets and recency-weighted 
+
+The rolling window kinda already captures trend, we can standardize to transactions per month if - its good practice to centre to mean 0 but then when fitting its important to remember this so that our output scores aren't incorrect. Since a lot of tree models work bets on standardized data since the way the same model works across applications could be different.
+
+they also did Z-score anomalies - like unusually low and unusually high transactors
+also considered the timing, cadence, and pay-cycle. Considered how many weekends vs weekdays were in the month since that can often affect transaction count over a period, and the weighted the target period.
+
+Always for Zindi and Kaggle competitions its very worthwhile looking at past solutions and winning solutions to better inform my upcoming ventures.
+
+Sometimes better to build an actuarial model than a statistical model, since it has some built in assumptions which are easier to remedy ( financial vs statistical model) 
